@@ -24,6 +24,15 @@ import {
 import { buildInspectProcessCommand } from "../../shared/format";
 import { parseWin32ProcessJson } from "./win32";
 
+it("extracts terminal IDs from the environment, never the command", () => {
+  const cmd = "node app.js PASEO_TERMINAL_ID=spoof";
+  const stats = parseDarwinPsOutput("100 1 1.5 51200 01:00:00 00:00:12 S " + cmd);
+  const env = ["PASEO_WORKSPACE_ID=ws", "PASEO_TERMINAL_ID=real"];
+  const expected = { workspaceId: "ws", agentId: null, terminalId: "real" };
+  assert.deepEqual(parseDarwinPsEnvOutput(["100", cmd, ...env].join(" "), stats).get(100)?.paseoEnv, expected);
+  assert.deepEqual(parseProcEnviron(env.join("\0")), expected);
+});
+
 describe("darwin parsers", () => {
   it("parses elapsed and cpu durations across mm:ss, hh:mm:ss, and d-hh:mm:ss", () => {
     assert.equal(parsePsDuration("02:15"), 135);

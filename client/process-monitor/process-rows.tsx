@@ -1,8 +1,8 @@
-import { useAgent } from "@getpaseo/plugin/client";
+import { useAgent, useWorkspace } from "@getpaseo/plugin/client";
 import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, memo, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { type SortMode, formatCpu, formatMemory, formatShortUptime } from "../../shared/format";
+import { type SortMode, normalizePortNumber, formatCpu, formatMemory, formatShortUptime } from "../../shared/format";
 import type {
   AgentProcessGroup,
   ProcessItem,
@@ -19,7 +19,6 @@ import {
   type ProcessUnit,
   collectUniquePorts,
   formatProcessDisplay,
-  formatUnitPorts,
   groupProcessUnits,
   shortenHomePath,
   summarizeProcessUnit,
@@ -49,7 +48,7 @@ export type { SortMode };
 
 export interface StopRequest {
   scope: "pids" | "residual" | "idle";
-  targets?: ProcessRef[];
+  targets: ProcessRef[];
   label: string;
 }
 
@@ -57,7 +56,6 @@ export interface DrillUnitSelection {
   unitKey: string;
   sessionId: string;
   context: ProcessHierarchy;
-  agentId?: string | null;
 }
 
 function AgentProviderIcon({
@@ -77,21 +75,35 @@ function AgentProviderIcon({
   return null;
 }
 
-function PortBadge({ label, colors }: { label: string; colors: ThemeColors }) {
+export const PortContext = createContext<{
+  parents?: Map<number, ProcessItem>;
+  toggle: (port: string) => void;
+}>({ toggle: () => {} });
+
+function PortBadge({ ports, colors }: { ports: readonly string[]; colors: ThemeColors }) {
+  const { toggle } = useContext(PortContext);
   return (
-    <Text
-      numberOfLines={1}
-      style={{
-        color: colors.accent,
-        fontSize: 11,
-        fontWeight: "500",
-        fontFamily: MONO_FONT,
-        flexShrink: 0,
-      }}
-    >
-      {label}
-    </Text>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5, flexShrink: 1 }}>
+      {ports.map((port) => (
+        <Pressable key={port} accessibilityRole="button" accessibilityLabel={`Filter by port ${port}`}
+          onPress={(event) => { event.stopPropagation(); toggle(normalizePortNumber(port)); }}>
+          <Text style={{ color: colors.accent, fontSize: 11, fontWeight: "500", fontFamily: MONO_FONT }}>
+            {port}
+          </Text>
+        </Pressable>
+      ))}
+    </View>
   );
+}
+
+function useUnits(processes: ProcessItem[] | undefined, sort: SortMode) {
+  const { parents } = useContext(PortContext);
+  return useMemo(() => {
+    if (!processes) return [];
+    if (!parents) return groupProcessUnits(processes, sort);
+    // Keep context out of every action and metric, including group Kill.
+    return processes.flatMap((p) => groupProcessUnits([p], sort));
+  }, [processes, sort, parents]);
 }
 
 function GroupChip({
@@ -186,10 +198,17 @@ export const ProcessRow = memo(function ProcessRow({
   const hasHoverTooltip =
     !showFullPath && (fullCommand !== display.title || display.title.length > 26);
   const isHovered = hasHoverTooltip && hovered;
-  const portLabel =
-    !proc.isDirectAgentRoot && proc.listeningPorts.length > 0
-      ? formatUnitPorts(proc.listeningPorts)
-      : "";
+  const { parents } = useContext(PortContext);
+  const ancestors: ProcessItem[] = [];
+  if (parents) {
+    const seen = new Set([proc.pid]);
+    let parent = parents.get(proc.ppid);
+    while (parent && !seen.has(parent.pid)) {
+      ancestors.unshift(parent);
+      seen.add(parent.pid);
+      parent = parents.get(parent.ppid);
+    }
+  }
 
   function scheduleHover() {
     if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
@@ -227,6 +246,12 @@ export const ProcessRow = memo(function ProcessRow({
       }}
     >
       <View style={{ position: "relative", flex: 1, minWidth: 0 }}>
+        {ancestors.map((p, index) => (
+          <Text key={p.pid} numberOfLines={1} style={{ fontSize: 11, marginLeft: Math.min(index, 5) * 8,
+            color: colors.foregroundMuted, opacity: 0.75 }}>
+            {formatProcessDisplay(p).title} · {p.pid}
+          </Text>
+        ))}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`View details for ${display.title}`}
@@ -248,16 +273,16 @@ export const ProcessRow = memo(function ProcessRow({
                 <Text
                   numberOfLines={1}
                   style={{
-                    color: colors.foreground,
+                    color: parents ? colors.accent : colors.foreground,
                     fontSize: 12.5,
                     fontWeight: "500",
                     fontFamily: MONO_FONT,
                     flexShrink: 1,
                   }}
                 >
-                  {display.title}
+                  {ancestors.length ? "↳ " : ""}{display.title}
                 </Text>
-                {portLabel ? <PortBadge label={portLabel} colors={colors} /> : null}
+                {proc.listeningPorts.length ? <PortBadge ports={proc.listeningPorts} colors={colors} /> : null}
                 {isRootInDetail ? (
                   <View
                     style={{
@@ -386,7 +411,6 @@ export const ProcessRow = memo(function ProcessRow({
 export const ProcessUnitRow = memo(function ProcessUnitRow({
   unit,
   sessionId,
-  agentId,
   context,
   sortMode,
   hasTopDivider = false,
@@ -402,7 +426,6 @@ export const ProcessUnitRow = memo(function ProcessUnitRow({
 }: {
   unit: ProcessUnit;
   sessionId: string;
-  agentId?: string | null;
   context: ProcessHierarchy;
   sortMode: SortMode;
   hasTopDivider?: boolean;
@@ -445,7 +468,6 @@ export const ProcessUnitRow = memo(function ProcessUnitRow({
   const anyBusy = unit.stopTargets.some((t) => stoppingPids.has(t.pid));
   const unitInvestigateKey = `unit:${unit.key}`;
   const investigatingUnit = investigatingKey === unitInvestigateKey;
-  const portsText = !unit.root.isDirectAgentRoot ? formatUnitPorts(unit.listeningPorts) : "";
   const investigateTargets = unit.processes.map((p) => ({
     pid: p.pid,
     startedAtMs: p.startedAtMs,
@@ -476,7 +498,6 @@ export const ProcessUnitRow = memo(function ProcessUnitRow({
             unitKey: unit.key,
             sessionId,
             context,
-            agentId,
           })
         }
         style={{
@@ -499,7 +520,7 @@ export const ProcessUnitRow = memo(function ProcessUnitRow({
               >
                 {summary.title}
               </Text>
-              {portsText ? <PortBadge label={portsText} colors={colors} /> : null}
+              {unit.listeningPorts.length ? <PortBadge ports={unit.listeningPorts} colors={colors} /> : null}
               <GroupChip label={`${unit.processes.length}`} hovered={hovered} colors={colors} />
             </View>
             {unit.stale && unit.staleLabel ? (
@@ -566,7 +587,7 @@ export const ProcessUnitRow = memo(function ProcessUnitRow({
 export const ProcessUnitDetailView = memo(function ProcessUnitDetailView({
   unit,
   context,
-  agentId,
+  session,
   sortMode,
   stoppingPids,
   investigatingKey,
@@ -574,14 +595,14 @@ export const ProcessUnitDetailView = memo(function ProcessUnitDetailView({
   stopVerb,
   colors,
   onBack,
-  onOpenAgent,
+  onOpenTarget,
   onSelectDetail,
   onInvestigate,
   onStop,
 }: {
   unit: ProcessUnit;
   context: ProcessHierarchy;
-  agentId?: string | null;
+  session: AgentProcessGroup;
   sortMode: SortMode;
   stoppingPids: ReadonlySet<number>;
   investigatingKey: string | null;
@@ -589,14 +610,13 @@ export const ProcessUnitDetailView = memo(function ProcessUnitDetailView({
   stopVerb: string;
   colors: ThemeColors;
   onBack: () => void;
-  onOpenAgent: (agentId: string) => void;
+  onOpenTarget: (workspaceId: string, tabs: AgentProcessGroup[]) => void;
   onSelectDetail: (target: ProcessDetailTarget) => void;
   onInvestigate: (target: InvestigateConfirmTarget) => void;
   onStop: (request: StopRequest) => void;
 }) {
   const [commandExpanded, setCommandExpanded] = useState(false);
   const summary = useMemo(() => summarizeProcessUnit(unit), [unit]);
-  const portsText = !unit.root.isDirectAgentRoot ? formatUnitPorts(unit.listeningPorts) : "";
   const anyBusy = unit.stopTargets.some((t) => stoppingPids.has(t.pid));
   const unitInvestigateKey = `unit:${unit.key}`;
   const investigatingUnit = investigatingKey === unitInvestigateKey;
@@ -671,7 +691,7 @@ export const ProcessUnitDetailView = memo(function ProcessUnitDetailView({
             >
               {summary.title}
             </Text>
-            {portsText ? <PortBadge label={portsText} colors={colors} /> : null}
+            {unit.listeningPorts.length ? <PortBadge ports={unit.listeningPorts} colors={colors} /> : null}
           </View>
           <Text
             selectable
@@ -763,12 +783,12 @@ export const ProcessUnitDetailView = memo(function ProcessUnitDetailView({
               }
             />
           ) : null}
-          {agentId ? (
+          {session.workspaceId && (session.agentId || session.terminalId) ? (
             <View style={{ marginLeft: "auto" }}>
               <QuietNavLink
                 label="Session"
                 colors={colors}
-                onPress={() => onOpenAgent(agentId)}
+                onPress={() => onOpenTarget(session.workspaceId!, [session])}
               />
             </View>
           ) : null}
@@ -877,20 +897,10 @@ export const SessionCard = memo(function SessionCard({
     [session.processes],
   );
   const anyBusy = stopRefs.some((r) => stoppingPids.has(r.pid));
-  const sessionUnits = useMemo(
-    () => groupProcessUnits(session.processes, sortMode),
-    [session.processes, sortMode],
-  );
+  const sessionUnits = useUnits(session.processes, sortMode);
   const sessionPorts = useMemo(
-    () =>
-      !isUnknown
-        ? formatUnitPorts(
-            collectUniquePorts(
-              session.processes.flatMap((p) => (p.isDirectAgentRoot ? [] : p.listeningPorts)),
-            ),
-          )
-        : "",
-    [isUnknown, session.processes],
+    () => collectUniquePorts(session.processes.flatMap((p) => p.listeningPorts)),
+    [session.processes],
   );
 
   const context: ProcessHierarchy = {
@@ -960,8 +970,8 @@ export const SessionCard = memo(function SessionCard({
               }}
             >
               {pluralize(session.processes.length, "process", "processes")}
-              {sessionPorts ? ` · ${sessionPorts}` : ""}
             </Text>
+            {sessionPorts.length ? <PortBadge ports={sessionPorts} colors={colors} /> : null}
           </View>
         </Pressable>
 
@@ -1021,7 +1031,6 @@ export const SessionCard = memo(function SessionCard({
               key={`unit-${unit.key}`}
               unit={unit}
               sessionId={session.id}
-              agentId={session.agentId}
               context={context}
               sortMode={sortMode}
               hasTopDivider={idx > 0}
@@ -1056,7 +1065,7 @@ const TabSection = memo(function TabSection({
   colors,
   onToggleTab,
   onDrillUnit,
-  onOpenAgent,
+  onOpenTarget,
   onSelectDetail,
   onInvestigate,
   onStop,
@@ -1074,7 +1083,7 @@ const TabSection = memo(function TabSection({
   colors: ThemeColors;
   onToggleTab: (tabId: string, currentExpanded: boolean) => void;
   onDrillUnit: (selection: DrillUnitSelection) => void;
-  onOpenAgent: (agentId: string) => void;
+  onOpenTarget: (workspaceId: string, tabs: AgentProcessGroup[]) => void;
   onSelectDetail: (target: ProcessDetailTarget) => void;
   onInvestigate: (target: InvestigateConfirmTarget) => void;
   onStop: (request: StopRequest) => void;
@@ -1082,10 +1091,7 @@ const TabSection = memo(function TabSection({
   const defaultExpanded = scopeKind === "session" || isFirstTab;
   const isExpanded = expandedTabs[tab.id] ?? defaultExpanded;
 
-  const units = useMemo(
-    () => (isExpanded ? groupProcessUnits(tab.processes, sortMode) : []),
-    [isExpanded, tab.processes, sortMode],
-  );
+  const units = useUnits(isExpanded ? tab.processes : undefined, sortMode);
 
   const context: ProcessHierarchy = {
     projectName: ws.projectName,
@@ -1160,7 +1166,7 @@ const TabSection = memo(function TabSection({
           compact={compact}
           colors={colors}
           fullAction={
-            tab.agentId ? (
+            tab.agentId || tab.terminalId ? (
               <View testID="hogwatcher-open-session-btn">
                 <QuietIconButton
                   icon="ArrowUpRight"
@@ -1168,7 +1174,7 @@ const TabSection = memo(function TabSection({
                   tooltip="Open session"
                   variant="ghost"
                   colors={colors}
-                  onPress={() => onOpenAgent(tab.agentId!)}
+                  onPress={() => onOpenTarget(ws.workspaceId, [tab])}
                 />
               </View>
             ) : undefined
@@ -1183,7 +1189,6 @@ const TabSection = memo(function TabSection({
               key={`unit-${unit.key}`}
               unit={unit}
               sessionId={tab.id}
-              agentId={tab.agentId}
               context={context}
               sortMode={sortMode}
               hasTopDivider={idx > 0}
@@ -1220,7 +1225,7 @@ const WorkspaceCard = memo(function WorkspaceCard({
   onToggleWorkspace,
   onToggleTab,
   onDrillUnit,
-  onOpenAgent,
+  onOpenTarget,
   onSelectDetail,
   onInvestigate,
   onStop,
@@ -1240,12 +1245,13 @@ const WorkspaceCard = memo(function WorkspaceCard({
   onToggleWorkspace: (workspaceId: string, currentExpanded: boolean) => void;
   onToggleTab: (tabId: string, currentExpanded: boolean) => void;
   onDrillUnit: (selection: DrillUnitSelection) => void;
-  onOpenAgent: (agentId: string) => void;
+  onOpenTarget: (workspaceId: string, tabs: AgentProcessGroup[]) => void;
   onSelectDetail: (target: ProcessDetailTarget) => void;
   onInvestigate: (target: InvestigateConfirmTarget) => void;
   onStop: (request: StopRequest) => void;
 }) {
   const [headerHovered, setHeaderHovered] = useState(false);
+  const workspaceName = useWorkspace(ws.workspaceId, (w) => w.title || w.name) || ws.workspaceName;
   const singleTab = ws.tabs.length === 1 ? ws.tabs[0]! : null;
   const isExpanded = singleTab
     ? (expandedTabs[singleTab.id] ??
@@ -1253,29 +1259,27 @@ const WorkspaceCard = memo(function WorkspaceCard({
     : (expandedWorkspaces[ws.workspaceId] ??
       (isFirstWorkspace || scopeKind === "workspace" || scopeKind === "session"));
 
-  const singleTabUnits = useMemo(
-    () => (singleTab && isExpanded ? groupProcessUnits(singleTab.processes, sortMode) : []),
-    [singleTab, isExpanded, sortMode],
-  );
+  const singleTabUnits = useUnits(isExpanded ? singleTab?.processes : undefined, sortMode);
 
   const singleTabContext = useMemo<ProcessHierarchy | null>(
     () =>
       singleTab
         ? {
             projectName: ws.projectName,
-            workspaceName: ws.workspaceName,
+            workspaceName,
             workspaceId: singleTab.workspaceId,
             sessionTitle: singleTab.title,
             sessionKind: singleTab.kind,
             isLingering: false,
           }
         : null,
-    [singleTab, ws.projectName, ws.workspaceName],
+    [singleTab, ws.projectName, workspaceName],
   );
 
   const metaParts: string[] = [];
   if (showProjectInline && ws.projectName) metaParts.push(ws.projectName);
   if (singleTab) {
+    if (singleTab.terminalId) metaParts.push(singleTab.title);
     metaParts.push(pluralize(singleTab.processes.length, "process", "processes"));
     if (singleTab.staleCount > 0) metaParts.push(`${singleTab.staleCount} idle`);
   } else {
@@ -1334,7 +1338,7 @@ const WorkspaceCard = memo(function WorkspaceCard({
                   flexShrink: 1,
                 }}
               >
-                {ws.workspaceName}
+                {workspaceName}
               </Text>
             </View>
             <Text
@@ -1357,15 +1361,15 @@ const WorkspaceCard = memo(function WorkspaceCard({
           compact={compact}
           colors={colors}
           fullAction={
-            singleTab?.agentId ? (
+            !ws.workspaceId.startsWith("shared:") ? (
               <View testID="hogwatcher-open-session-btn">
                 <QuietIconButton
                   icon="ArrowUpRight"
-                  label={`Open ${ws.workspaceName} session`}
+                  label={`Open ${workspaceName}`}
                   tooltip="Open session"
                   variant="ghost"
                   colors={colors}
-                  onPress={() => onOpenAgent(singleTab.agentId!)}
+                  onPress={() => onOpenTarget(ws.workspaceId, ws.tabs)}
                 />
               </View>
             ) : undefined
@@ -1380,7 +1384,6 @@ const WorkspaceCard = memo(function WorkspaceCard({
               key={`unit-${unit.key}`}
               unit={unit}
               sessionId={singleTab.id}
-              agentId={singleTab.agentId}
               context={singleTabContext}
               sortMode={sortMode}
               stoppingPids={stoppingPids}
@@ -1415,7 +1418,7 @@ const WorkspaceCard = memo(function WorkspaceCard({
               colors={colors}
               onToggleTab={onToggleTab}
               onDrillUnit={onDrillUnit}
-              onOpenAgent={onOpenAgent}
+              onOpenTarget={onOpenTarget}
               onSelectDetail={onSelectDetail}
               onInvestigate={onInvestigate}
               onStop={onStop}
@@ -1444,7 +1447,7 @@ export const ProjectGroupCard = memo(function ProjectGroupCard({
   onToggleWorkspace,
   onToggleTab,
   onDrillUnit,
-  onOpenAgent,
+  onOpenTarget,
   onSelectDetail,
   onInvestigate,
   onStop,
@@ -1465,7 +1468,7 @@ export const ProjectGroupCard = memo(function ProjectGroupCard({
   onToggleWorkspace: (workspaceId: string, currentExpanded: boolean) => void;
   onToggleTab: (tabId: string, currentExpanded: boolean) => void;
   onDrillUnit: (selection: DrillUnitSelection) => void;
-  onOpenAgent: (agentId: string) => void;
+  onOpenTarget: (workspaceId: string, tabs: AgentProcessGroup[]) => void;
   onSelectDetail: (target: ProcessDetailTarget) => void;
   onInvestigate: (target: InvestigateConfirmTarget) => void;
   onStop: (request: StopRequest) => void;
@@ -1541,7 +1544,7 @@ export const ProjectGroupCard = memo(function ProjectGroupCard({
             onToggleWorkspace={onToggleWorkspace}
             onToggleTab={onToggleTab}
             onDrillUnit={onDrillUnit}
-            onOpenAgent={onOpenAgent}
+            onOpenTarget={onOpenTarget}
             onSelectDetail={onSelectDetail}
             onInvestigate={onInvestigate}
             onStop={onStop}

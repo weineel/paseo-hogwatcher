@@ -70,8 +70,9 @@ export function parseProcStat(content: string): ParsedLinuxProcStat | null {
 
 export function parseProcEnviron(
   buf: Buffer | string,
-): { agentId: string | null; workspaceId: string | null } | null {
+): { agentId: string | null; workspaceId: string | null; terminalId?: string } | null {
   const raw = typeof buf === "string" ? buf : buf.toString("utf8");
+  let terminalId: string | undefined;
   let agentId: string | null = null;
   let workspaceId: string | null = null;
   for (const entry of raw.split("\0")) {
@@ -81,9 +82,9 @@ export function parseProcEnviron(
     } else if (entry.startsWith("PASEO_WORKSPACE_ID=")) {
       workspaceId = entry.slice("PASEO_WORKSPACE_ID=".length) || null;
     }
-    if (agentId && workspaceId) break;
+    if (entry.startsWith("PASEO_TERMINAL_ID=")) terminalId = entry.slice("PASEO_TERMINAL_ID=".length);
   }
-  return agentId || workspaceId ? { agentId, workspaceId } : null;
+  return agentId || workspaceId ? { agentId, workspaceId, ...(terminalId ? { terminalId } : {}) } : null;
 }
 
 export function parseProcCmdline(buf: Buffer | string): string {

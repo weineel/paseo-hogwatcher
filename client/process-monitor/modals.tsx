@@ -878,32 +878,34 @@ export function InvestigateConfirmModal({
   );
 }
 
-export function StopIdleConfirmModal({
-  open,
-  idleProcesses,
+export function StopConfirmModal({
+  label,
+  warnChildren,
+  processes,
   gracefulStop,
   busy,
   colors,
   onClose,
   onConfirm,
 }: {
-  open: boolean;
-  idleProcesses: readonly ProcessItem[];
+  label: string;
+  warnChildren: boolean;
+  processes: readonly ProcessItem[];
   gracefulStop: boolean;
   busy: boolean;
   colors: ThemeColors;
   onClose: () => void;
   onConfirm: () => void;
 }) {
-  const preview = idleProcesses.slice(0, 5);
-  const extra = Math.max(0, idleProcesses.length - preview.length);
+  const preview = processes.slice(0, 5);
+  const extra = Math.max(0, processes.length - preview.length);
   const verb = gracefulStop ? "Sends SIGTERM to" : "Ends";
 
   return (
     <Modal
-      title={gracefulStop ? "Stop idle processes?" : "End idle processes?"}
+      title={gracefulStop ? "Kill selected processes?" : "End selected processes?"}
       icon={<Icon name="AlertTriangle" size={18} color={colors.statusWarning} />}
-      open={open}
+      open={true}
       onOpenChange={(nextOpen) => {
         if (!nextOpen) onClose();
       }}
@@ -911,9 +913,13 @@ export function StopIdleConfirmModal({
       <Modal.Content scrollable>
         <View style={{ gap: 12 }}>
           <Text style={{ color: colors.foreground, fontSize: 13 }}>
-            {verb} {pluralize(idleProcesses.length, "idle process", "idle processes")} in active
-            workspaces.
+            {verb} {pluralize(processes.length, "process", "processes")} ({label}).
           </Text>
+          {warnChildren ? (
+            <Text style={{ color: colors.statusWarning, fontSize: 13 }}>
+              Stopping a parent may also interrupt children outside this selection.
+            </Text>
+          ) : null}
 
           {preview.length > 0 ? (
             <View
@@ -933,7 +939,7 @@ export function StopIdleConfirmModal({
                   numberOfLines={1}
                   style={{ color: colors.foregroundMuted, fontSize: 11, fontFamily: MONO_FONT }}
                 >
-                  {p.command}
+                  {p.pid} · {p.command}
                 </Text>
               ))}
               {extra > 0 ? (
@@ -954,7 +960,7 @@ export function StopIdleConfirmModal({
           >
             <QuietButton label="Cancel" colors={colors} onPress={onClose} />
             <QuietButton
-              label={`${gracefulStop ? "Kill" : "End"} ${idleProcesses.length} idle`}
+              label={`${gracefulStop ? "Kill" : "End"} ${processes.length}`}
               tone="danger"
               disabled={busy}
               colors={colors}

@@ -62,6 +62,7 @@ export const agentProcessGroupSchema = z.object({
   id: z.string(),
   kind: z.enum(["agent", "terminal", "workspace_cwd"]),
   agentId: z.string().nullable(),
+  terminalId: z.string().optional(),
   workspaceId: z.string().nullable(),
   title: z.string(),
   subtitle: z.string().nullable(),

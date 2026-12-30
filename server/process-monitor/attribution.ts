@@ -22,6 +22,7 @@ export interface AgentMeta {
 
 export interface AttributedProcess {
   proc: ObservedProcess;
+  terminalId?: string;
   agentId: string | null;
   workspaceId: string | null;
   /** Set when cwd matches a directory shared by 2+ active workspaces in the same project. */
@@ -94,6 +95,7 @@ export function getExcludedPids(procs: ReadonlyMap<number, ObservedProcess>): Se
 export interface StickyAttributionRecord {
   pid: number;
   startedAtMs: number;
+  terminalId?: string;
   agentId: string | null;
   workspaceId: string | null;
   attribution: AttributionSource;
@@ -190,6 +192,7 @@ export function attributeProcesses(params: {
 
   const preliminary: Array<{
     proc: ObservedProcess;
+    terminalId?: string;
     agentId: string | null;
     workspaceId: string | null;
     attribution: AttributionSource;
@@ -203,6 +206,7 @@ export function attributeProcesses(params: {
       continue;
     }
 
+    let terminalId = proc.paseoEnv?.terminalId;
     let agentId = proc.paseoEnv?.agentId ?? null;
     let workspaceId = proc.paseoEnv?.workspaceId ?? null;
     let attribution: AttributionSource | null = agentId || workspaceId ? "env" : null;
@@ -211,6 +215,7 @@ export function attributeProcesses(params: {
     if (!attribution) {
       const sticky = stickyByPid.get(proc.pid);
       if (sticky && sameProcessIdentity(proc.startedAtMs, sticky.startedAtMs)) {
+        terminalId = sticky.terminalId;
         agentId = sticky.agentId;
         workspaceId = sticky.workspaceId;
         attribution = sticky.attribution;
@@ -225,6 +230,7 @@ export function attributeProcesses(params: {
         const parentProc = procsByPid.get(cursorPid);
         if (!parentProc) break;
         if (parentProc.paseoEnv && (parentProc.paseoEnv.agentId || parentProc.paseoEnv.workspaceId)) {
+          terminalId = parentProc.paseoEnv.terminalId;
           agentId = parentProc.paseoEnv.agentId;
           workspaceId = parentProc.paseoEnv.workspaceId;
           attribution = "ppid";
@@ -232,6 +238,7 @@ export function attributeProcesses(params: {
         }
         const parentSticky = stickyByPid.get(cursorPid);
         if (parentSticky && sameProcessIdentity(parentProc.startedAtMs, parentSticky.startedAtMs)) {
+          terminalId = parentSticky.terminalId;
           agentId = parentSticky.agentId;
           workspaceId = parentSticky.workspaceId;
           attribution = "ppid";
@@ -252,6 +259,7 @@ export function attributeProcesses(params: {
       stickyByPid.set(proc.pid, {
         pid: proc.pid,
         startedAtMs: proc.startedAtMs,
+        terminalId,
         agentId,
         workspaceId,
         attribution,
@@ -260,6 +268,7 @@ export function attributeProcesses(params: {
 
     preliminary.push({
       proc,
+      terminalId,
       agentId,
       workspaceId,
       attribution,

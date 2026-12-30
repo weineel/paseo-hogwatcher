@@ -28,20 +28,16 @@ export async function executeStop(params: {
   const stillRunning: number[] = [];
   const failed: Array<{ pid: number; error: string }> = [];
 
-  const resolvedTargets: ProcessRef[] = [];
-
-  if (scope === "residual") {
-    for (const proc of collectBulkResidualProcesses(snapshot.data.lingeringSessions)) {
-      resolvedTargets.push({ pid: proc.pid, startedAtMs: proc.startedAtMs });
-    }
-  } else if (scope === "idle") {
-    for (const proc of collectBulkIdleProcesses(snapshot.data.activeWorkspaces)) {
-      resolvedTargets.push({ pid: proc.pid, startedAtMs: proc.startedAtMs });
-    }
+  let resolvedTargets: ProcessRef[];
+  if (scope === "pids") {
+    resolvedTargets = [...(targets ?? [])];
   } else {
-    for (const target of targets ?? []) {
-      resolvedTargets.push(target);
-    }
+    // A refresh may shrink a confirmed bulk operation, never expand it.
+    const requested = targets && new Map(targets.map((target) => [target.pid, target.startedAtMs]));
+    const eligible = scope === "idle"
+      ? collectBulkIdleProcesses(snapshot.data.activeWorkspaces)
+      : collectBulkResidualProcesses(snapshot.data.lingeringSessions);
+    resolvedTargets = eligible.filter((p) => !requested || requested.get(p.pid) === p.startedAtMs);
   }
 
   // Order targets top-down (parents before children) so supervisors (--watch, nodemon, pnpm)

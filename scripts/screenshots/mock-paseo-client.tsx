@@ -62,6 +62,10 @@ export function useSettings(_definition: unknown) {
   };
 }
 
+export function useWorkspace() { return null; }
+
+export function useTerminals() { return []; }
+
 export function useWorkspaces() {
   return FIXTURE_WORKSPACES;
 }

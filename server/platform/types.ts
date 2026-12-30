@@ -19,6 +19,7 @@ export interface ObservedProcess extends ProcessRef {
   state: string;
   stateFlag: ProcessStateFlag | null;
   paseoEnv: {
+    terminalId?: string;
     agentId: string | null;
     workspaceId: string | null;
   } | null;

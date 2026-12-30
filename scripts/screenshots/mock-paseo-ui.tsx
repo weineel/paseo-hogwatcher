@@ -327,6 +327,10 @@ export function SettingsRow({
   );
 }
 
+export function Select({ title }: { title: string }) {
+  return <Text style={{ color: colors.foreground, fontSize: 12 }}>{title} ▾</Text>;
+}
+
 export function SettingsSelect({
   label,
   hint,

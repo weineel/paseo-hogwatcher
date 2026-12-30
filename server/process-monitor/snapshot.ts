@@ -318,6 +318,17 @@ export class SnapshotService {
       ignoreMatchers,
     });
 
+    const terminals = new Map<string, { workspaceId: string; name: string }>();
+    if (attributed.some((item) => item.terminalId && !item.agentId)) {
+      try {
+        for (const terminal of (await paseo.terminals.list()).entries) {
+          terminals.set(terminal.id, terminal);
+        }
+      } catch {
+        // A disconnected terminal host must not hide the rest of the snapshot.
+      }
+    }
+
     // Positively resolve any agentId present in process environments that wasn't in the active list.
     const missingAgentIds = new Set<string>();
     for (const item of attributed) {
@@ -701,7 +712,10 @@ export class SnapshotService {
         continue;
       }
 
-      if (!ws || ws.archived) {
+      const terminal = item.terminalId ? terminals.get(item.terminalId) : undefined;
+      const terminalId = terminal?.workspaceId === wsId ? item.terminalId : undefined;
+      // Terminal-only workspaces may be absent from the workspace listing.
+      if ((!ws && !terminalId) || ws?.archived || positivelyArchivedWs) {
         if (positivelyArchivedWs) {
           lingeringProcessCount += 1;
           lingeringRssKb += item.proc.rssKb;
@@ -742,16 +756,17 @@ export class SnapshotService {
         continue;
       }
 
-      const groupKey = item.attribution === "cwd" ? `cwd:${wsId}` : `terminal:${wsId}`;
+      const groupKey = terminalId ? "terminal:" + terminalId : "cwd:" + wsId;
       addProcessToGroup(
         getOrCreateTabMap(activeTabsByWorkspace, wsId),
         groupKey,
         () => ({
           id: groupKey,
-          kind: item.attribution === "cwd" ? "workspace_cwd" : "terminal",
+          kind: terminalId ? "terminal" : "workspace_cwd",
+          terminalId,
           agentId: null,
           workspaceId: wsId,
-          title: item.attribution === "cwd" ? "Other processes" : "Workspace terminals",
+          title: terminalId ? terminal!.name || "Terminal" : "Other processes",
           subtitle: null,
           status: null,
           lingering: false,

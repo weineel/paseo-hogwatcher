@@ -18,7 +18,8 @@ import { spawnInvestigatorAgent } from "./investigate";
 import { compileCommandPatterns, findMatchingPattern, matchesAnyPattern } from "./patterns";
 import { SnapshotService, type SnapshotBundle } from "./snapshot";
 import { executeStop } from "./stop";
-import { buildScopeOptions, filterSnapshotByScope } from "../../shared/process-monitor/scope";
+import { firstTarget } from "../../client/process-monitor/navigation";
+import { buildScopeOptions, filterSnapshotByScope, portFilter } from "../../shared/process-monitor/scope";
 import {
   buildWhitelistChoices,
   formatUnitPorts,
@@ -46,6 +47,53 @@ function makeProc(overrides: Partial<ObservedProcess> = {}): ObservedProcess {
     ...overrides,
   };
 }
+
+describe("terminal attribution", () => {
+  it("groups verified terminals separately, including their env-scrubbed children", async () => {
+    const workspaceId = "wks_terminal";
+    const terminal = (pid: number, terminalId: string) => makeProc({
+      pid, paseoEnv: { agentId: null, workspaceId, terminalId },
+    });
+    const inspector: ProcessInspector = {
+      capabilities: {
+        platform: "darwin", supported: true, unsupportedReason: null, env: true,
+        cwd: true, state: true, ports: true, outputAge: true, gracefulStop: true,
+      },
+      async listProcesses() {
+        return [terminal(421, "a"), terminal(422, "b"), makeProc({ pid: 423, ppid: 421 }),
+          terminal(424, "wrong"), terminal(425, "gone")];
+      },
+      async inspectDetails() { return new Map(); },
+      async stopProcess() { throw new Error("unexpected stop"); },
+      async dispose() {},
+    };
+    const empty = { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) };
+    const paseo = {
+      workspaces: empty, agents: empty,
+      terminals: { list: async () => ({ entries: [
+        { id: "a", workspaceId, name: "Frontend" },
+        { id: "b", workspaceId, name: "Backend" },
+        { id: "wrong", workspaceId: "other", name: "Wrong workspace" },
+      ] }) },
+    } as never;
+    const service = new SnapshotService(inspector, async () => ({
+      ignorePatterns: "", allowStalePatterns: "", staleIdleMinutes: 60,
+    }));
+    const { data } = await service.getSnapshot(paseo, false);
+    const tabs = data.activeWorkspaces[0]!.tabs;
+    assert.deepEqual(tabs.map((t) => t.title), ["Frontend", "Backend"]);
+    assert.equal(tabs[0]!.processes.length, 2);
+    assert.equal(data.unknownSessions[0]?.processes.length, 2);
+    const layout = {
+      panes: [{ id: "pane", kind: "main" as const, tabIds: ["b", "a"], activeTabId: "a" }],
+      tabs: ["a", "b"].map((id) => ({
+        id, title: id, paneId: "pane", panelId: "paseo/terminal", params: { terminalId: id },
+        locations: [], modified: false,
+      })),
+    };
+    assert.equal(firstTarget(tabs, layout)?.terminalId, "b");
+  });
+});
 
 describe("pattern matching", () => {
   it("splits strictly on newlines and strips stateful g/y regex flags", () => {
@@ -672,6 +720,11 @@ describe("executeStop safety", () => {
       ]),
     };
 
+    const restricted = await executeStop({
+      scope: "idle", targets: [cwdItem], snapshot: bundle, inspector: fakeInspector,
+    });
+    assert.deepEqual(restricted.stopped, []);
+
     // Bulk idle stop must stop 8002 (env) and skip 8001 (cwd-only).
     const idleRes = await executeStop({ scope: "idle", snapshot: bundle, inspector: fakeInspector });
     assert.deepEqual(idleRes.stopped, [8002]);
@@ -788,7 +841,8 @@ describe("snapshot scoping", () => {
               staleCount: 0,
               cpuPercent: 2,
               rssKb: 50_000,
-              processes: [mkItem(12, 50_000, 2)],
+              terminalId: "t1",
+              processes: [{ ...mkItem(12, 50_000, 2), listeningPorts: [":5173"] }],
             },
           ],
         },
@@ -821,6 +875,20 @@ describe("snapshot scoping", () => {
         },
       ],
     };
+
+    const filtered = filterSnapshotByScope(snapshot, { kind: "all" }, portFilter("listening", "3000, 5173")!);
+    assert.equal(filtered.totalProcessCount, 1);
+    assert.equal(filtered.totalRssKb, 50_000);
+    assert.equal(filtered.totalCpuPercent, 2);
+    assert.equal(filtered.lingeringProcessCount, 0);
+    assert.equal(filtered.activeWorkspaces.length, 1);
+    const layout = { panes: [], tabs: [] };
+    assert.equal(firstTarget(filtered.activeWorkspaces[0]!.tabs, layout)?.terminalId, "t1");
+    assert.equal(firstTarget(snapshot.activeWorkspaces[0]!.tabs.slice().reverse(), layout)?.agentId, "agt_1");
+    assert.equal(filterSnapshotByScope(snapshot, { kind: "all" }, portFilter("quiet", "")!).totalProcessCount, 3);
+    assert.equal(filterSnapshotByScope(snapshot, { kind: "all" }, portFilter("all", "517")!).totalProcessCount, 0);
+    assert.equal(portFilter("all", "70000"), null);
+    assert.equal(portFilter("all", "3000,"), null);
 
     const byProject = filterSnapshotByScope(snapshot, { kind: "project", projectName: "proj-a" });
     assert.equal(byProject.activeWorkspaces.length, 1);

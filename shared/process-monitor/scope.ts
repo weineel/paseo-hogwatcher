@@ -1,4 +1,4 @@
-import { type SortMode, compareByMetric, roundCpu } from "../format";
+import { type SortMode, compareByMetric, normalizePortNumber, roundCpu } from "../format";
 import type {
   AgentProcessGroup,
   ProcessItem,
@@ -230,11 +230,25 @@ export function isSameScope(a: ProcessScope, b: ProcessScope): boolean {
   return false;
 }
 
+export type ListeningMode = "all" | "listening" | "quiet";
+
+export function portFilter(mode: ListeningMode, input: string) {
+  if (!input.trim()) {
+    if (mode === "all") return undefined;
+    return (p: ProcessItem) => (p.listeningPorts.length > 0) === (mode === "listening");
+  }
+  const ports = input.split(",").map((part) => part.trim());
+  if (ports.some((p) => !/^[1-9]\d{0,4}$/.test(p) || Number(p) > 65535)) return null;
+  const selected = new Set(ports);
+  return (p: ProcessItem) => p.listeningPorts.some((port) => selected.has(normalizePortNumber(port)));
+}
+
 export function filterSnapshotByScope(
   data: ProcessSnapshot,
   scope: ProcessScope,
+  matches?: (proc: ProcessItem) => boolean,
 ): ScopedSnapshotView {
-  if (scope.kind === "all") {
+  if (scope.kind === "all" && !matches) {
     return {
       lingeringSessions: data.lingeringSessions,
       unknownSessions: data.unknownSessions,
@@ -253,7 +267,9 @@ export function filterSnapshotByScope(
   let activeWorkspaces: WorkspaceProcessGroup[] = [];
   let label: ScopeDisplayLabel = { icon: "Filter", primary: "All", secondary: null };
 
-  if (scope.kind === "project") {
+  if (scope.kind === "all") {
+    ({ activeWorkspaces, lingeringSessions, unknownSessions } = data);
+  } else if (scope.kind === "project") {
     activeWorkspaces = data.activeWorkspaces.filter((w) => w.projectName === scope.projectName);
     const projectWsIds = new Set(activeWorkspaces.map((w) => w.workspaceId));
     lingeringSessions = data.lingeringSessions.filter(
@@ -317,6 +333,34 @@ export function filterSnapshotByScope(
         secondary: null,
       };
     }
+  }
+
+  if (matches) {
+    const filterGroups = (groups: AgentProcessGroup[]) => groups.flatMap((g) => {
+      const processes = g.processes.filter(matches);
+      if (!processes.length) return [];
+      return [{
+        ...g, processes,
+        rssKb: processes.reduce((sum, p) => sum + p.rssKb, 0),
+        cpuPercent: roundCpu(processes.reduce((sum, p) => sum + p.cpuPercent, 0)),
+        staleCount: processes.filter((p) => p.stale).length,
+      }];
+    });
+    lingeringSessions = filterGroups(lingeringSessions);
+    unknownSessions = filterGroups(unknownSessions);
+    activeWorkspaces = activeWorkspaces.flatMap((ws) => {
+      const tabs = filterGroups(ws.tabs);
+      if (!tabs.length) return [];
+      return [{
+        ...ws, tabs,
+        processCount: tabs.reduce((sum, t) => sum + t.processes.length, 0),
+        rssKb: tabs.reduce((sum, t) => sum + t.rssKb, 0),
+        cpuPercent: roundCpu(tabs.reduce((sum, t) => sum + t.cpuPercent, 0)),
+        staleCount: tabs.reduce((sum, t) => sum + t.staleCount, 0),
+        lingeringCount: lingeringSessions.reduce((sum, t) =>
+          sum + (t.workspaceId === ws.workspaceId ? t.processes.length : 0), 0),
+      }];
+    });
   }
 
   let totalRssKb = 0;

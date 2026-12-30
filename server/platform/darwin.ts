@@ -107,12 +107,12 @@ export function parseDarwinPsOutput(stdout: string): Map<number, ParsedPsRow> {
 }
 
 export interface ParsedDarwinEnv {
-  paseoEnv: { agentId: string | null; workspaceId: string | null } | null;
+  paseoEnv: { agentId: string | null; workspaceId: string | null; terminalId?: string } | null;
   osManagedService: boolean;
 }
 
 /**
- * Extracts PASEO_AGENT_ID, PASEO_WORKSPACE_ID, and launchd/app XPC_SERVICE_NAME strictly
+ * Extracts PASEO_AGENT_ID, PASEO_TERMINAL_ID, PASEO_WORKSPACE_ID, and launchd/app XPC_SERVICE_NAME strictly
  * from the environment suffix after `knownCommandLine`, so command-line arguments cannot spoof them.
  */
 export function parseDarwinPsEnvOutput(
@@ -141,6 +141,7 @@ export function parseDarwinPsEnvOutput(
     }
     if (envSlice === null) continue;
     const agentMatch = envSlice.match(/(?:^|\s)PASEO_AGENT_ID=([^\s]+)/);
+    const terminalId = envSlice.match(/(?:^|\s)PASEO_TERMINAL_ID=([^\s]+)/)?.[1];
     const wsMatch = envSlice.match(/(?:^|\s)PASEO_WORKSPACE_ID=([^\s]+)/);
     const xpcMatch = envSlice.match(/(?:^|\s)XPC_SERVICE_NAME=([^\s]+)/);
     const xpcService = xpcMatch?.[1] ?? null;
@@ -148,6 +149,7 @@ export function parseDarwinPsEnvOutput(
     const paseoEnv =
       agentMatch || wsMatch
         ? {
+            ...(terminalId ? { terminalId } : {}),
             agentId: agentMatch?.[1] ?? null,
             workspaceId: wsMatch?.[1] ?? null,
           }

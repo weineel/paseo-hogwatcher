@@ -7,11 +7,13 @@ import {
   useRpc,
   useSettings,
   useWorkspaces,
+  useTerminals,
 } from "@getpaseo/plugin/client";
 import {
   Icon,
   Modal,
   ScrollView,
+  Select,
   SidebarRow,
   TextInput,
   useToast,
@@ -26,7 +28,8 @@ import {
 } from "../../shared/format";
 import {
   DEFAULT_HOGWATCHER_SETTINGS,
-  type ProcessRef,
+  type ProcessItem,
+  type AgentProcessGroup,
   hogwatcherSettings,
   processInvestigateRpc,
   processKillRpc,
@@ -37,6 +40,8 @@ import {
   buildScopeOptions,
   collectBulkIdleProcesses,
   collectBulkResidualProcesses,
+  type ListeningMode,
+  portFilter,
   filterScopeOptions,
   filterSnapshotByScope,
   groupWorkspacesByProject,
@@ -60,17 +65,19 @@ import {
   type InvestigateConfirmTarget,
   type ProcessDetailTarget,
   ProcessDetailsView,
-  StopIdleConfirmModal,
+  StopConfirmModal,
   WhitelistProcessModal,
 } from "./modals";
 import {
   type DrillUnitSelection,
+  PortContext,
   ProcessUnitDetailView,
   ProjectGroupCard,
   SessionCard,
   type SortMode,
   type StopRequest,
 } from "./process-rows";
+import { firstTarget } from "./navigation";
 import { BadgeThresholdSelects, requestOpenWhitelistEditor } from "./settings";
 import {
   useFooterSnapshotSummary,
@@ -95,6 +102,8 @@ export function requestProcessMonitorModal(options?: OpenModalOptions): boolean 
 }
 
 function SessionProcessesBody({
+  hostId,
+  navigation,
   client,
   colors,
   compact,
@@ -102,6 +111,8 @@ function SessionProcessesBody({
   onCloseParent,
 }: {
   client: PluginClientContext;
+  hostId: string;
+  navigation?: PluginSurfaceProps["navigation"];
   colors: ThemeColors;
   compact: boolean;
   initialOptions?: OpenModalOptions;
@@ -131,7 +142,11 @@ function SessionProcessesBody({
   const [savingWhitelist, setSavingWhitelist] = useState(false);
   const [savedWhitelistPattern, setSavedWhitelistPattern] = useState<string | null>(null);
   const [stopMenuOpen, setStopMenuOpen] = useState(false);
-  const [confirmStopIdleOpen, setConfirmStopIdleOpen] = useState(false);
+  const [pendingStop, setPendingStop] = useState<{
+    request: StopRequest;
+    items: ProcessItem[];
+    warnChildren: boolean;
+  } | null>(null);
 
   const { data, isLoading, error } = useProcessSnapshot(true);
   const settings = useSettings(hogwatcherSettings);
@@ -163,7 +178,27 @@ function SessionProcessesBody({
     });
   }, [initialOptions?.expandLingeringWorkspaceId, data]);
 
-  const scoped = useMemo(() => (data ? filterSnapshotByScope(data, scope) : null), [data, scope]);
+  const [mode, setMode] = useState<ListeningMode>("all");
+  const [ports, setPorts] = useState("");
+  const matches = useMemo(() => portFilter(mode, ports), [mode, ports]);
+  const scoped = useMemo(
+    () => data && matches !== null ? filterSnapshotByScope(data, scope, matches) : null,
+    [data, scope, matches],
+  );
+  const processes = useMemo(() => {
+    const groups = data ? [...data.lingeringSessions, ...data.unknownSessions,
+      ...data.activeWorkspaces.flatMap((ws) => ws.tabs)] : [];
+    return new Map(groups.flatMap((group) => group.processes.map((p) => [p.pid, p] as const)));
+  }, [data]);
+  const portContext = useMemo(() => ({
+    parents: matches ? processes : undefined,
+    toggle(port: string) {
+      const clear = ports.trim() === port;
+      setPorts(clear ? "" : port);
+      setMode(clear ? "all" : "listening");
+      setDrilledUnit(null);
+    },
+  }), [matches, processes, ports]);
   const scopeOptions = useMemo(() => (data ? buildScopeOptions(data) : []), [data]);
   const filteredScopeOptions = useMemo(
     () => filterScopeOptions(scopeOptions, scopeQuery),
@@ -223,20 +258,11 @@ function SessionProcessesBody({
     return groupWorkspacesByProject(sortedWorkspaces, sortMode);
   }, [scoped, sortMode]);
 
-  const bulkResidualRefs = useMemo<ProcessRef[]>(
-    () =>
-      collectBulkResidualProcesses(sortedLingering).map((proc) => ({
-        pid: proc.pid,
-        startedAtMs: proc.startedAtMs,
-      })),
-    [sortedLingering],
-  );
-
-  const bulkResidualCount = bulkResidualRefs.length;
-
+  const residual = useMemo(() => collectBulkResidualProcesses(sortedLingering), [sortedLingering]);
+  const bulkResidualCount = residual.length;
   const bulkIdleProcesses = useMemo(
-    () => (scoped ? collectBulkIdleProcesses(scoped.activeWorkspaces) : []),
-    [scoped],
+    () => scoped && !lingeringOnly ? collectBulkIdleProcesses(scoped.activeWorkspaces) : [],
+    [scoped, lingeringOnly],
   );
 
   const settingsValues =
@@ -264,14 +290,14 @@ function SessionProcessesBody({
 
   const handleStop = useCallback(
     async (params: StopRequest) => {
-      const trackedPids = (params.targets ?? []).map((t) => t.pid);
+      const trackedPids = params.targets.map((t) => t.pid);
       if (trackedPids.length > 0) {
         setStoppingPids((prev) => new Set([...prev, ...trackedPids]));
       }
       try {
         const result = await stopProcesses({
           scope: params.scope,
-          ...(params.targets ? { targets: params.targets } : {}),
+          targets: params.targets,
         });
         if (result.stopped.length > 0) {
           toast.show(
@@ -306,21 +332,54 @@ function SessionProcessesBody({
     [stopProcesses, gracefulStop, toast, forceRefresh],
   );
 
-  const handleOpenAgent = useCallback(
-    async (agentId: string) => {
-      const target = client.composers({ agentId })[0];
-      if (!target) {
-        toast.error("Agent tab is not available on this host.");
-        return;
-      }
+  function requestStop(request: StopRequest) {
+    const items = request.targets.flatMap((ref) => {
+      const proc = processes.get(ref.pid);
+      return proc && proc.startedAtMs === ref.startedAtMs && (!matches || matches(proc)) ? [proc] : [];
+    });
+    if (!items.length || matches === null) {
+      toast.error("No matching targets remain. Refresh the process list.");
+      return;
+    }
+    const ids = new Set(items.map((p) => p.pid));
+    const warnChildren = [...processes.values()].some((p) => ids.has(p.ppid) && !ids.has(p.pid));
+    const targets = items.map(({ pid, startedAtMs }) => ({ pid, startedAtMs }));
+    if (request.scope === "pids" && items.length === 1 && !warnChildren) {
+      void handleStop({ ...request, targets });
+    } else {
+      setPendingStop({ request: { ...request, targets }, items, warnChildren });
+    }
+  }
+
+  const terminals = useTerminals();
+  const handleOpenTarget = useCallback(
+    async (workspaceId: string, tabs: AgentProcessGroup[]) => {
       try {
+        const layout = client.workspaceLayout(workspaceId);
+        const target = firstTarget(tabs, layout.get());
+        if (target?.agentId) {
+          const composer = client.composers({ agentId: target.agentId })[0];
+          if (composer) await composer.focus();
+          else if (navigation) navigation.openAgent({ agentId: target.agentId });
+          else throw new Error("Agent tab unavailable");
+        } else {
+          const terminalId = target?.terminalId;
+          const ref = terminals.find((t) => t.hostId === hostId && t.id === terminalId);
+          if (ref) {
+            client.paseo.terminals.ref(ref).focus();
+          } else if (navigation) {
+            if (terminalId) {
+              layout.open({ panelId: "paseo/terminal", params: { terminalId } });
+            }
+            navigation.openWorkspace({ workspaceId });
+          } else throw new Error("Workspace navigation unavailable");
+        }
         onCloseParent?.();
-        await target.focus();
       } catch {
-        toast.error("Could not focus agent tab.");
+        toast.error("Could not open this session. Refresh the process list and try again.");
       }
     },
-    [client, onCloseParent, toast],
+    [client, hostId, navigation, onCloseParent, terminals, toast],
   );
 
   const handleInvestigate = useCallback(
@@ -437,7 +496,7 @@ function SessionProcessesBody({
     return {
       unit,
       context: drilledUnit.context,
-      agentId: drilledUnit.agentId ?? session.agentId,
+      session,
     };
   }, [drilledUnit, scoped, sortMode]);
 
@@ -561,13 +620,14 @@ function SessionProcessesBody({
           onDrillUnit={handleDrillUnit}
           onSelectDetail={setDetailTarget}
           onInvestigate={handleInvestigate}
-          onStop={(req) => void handleStop(req)}
+          onStop={requestStop}
         />
       );
     });
 
   return (
     <TooltipThemeProvider value={colors}>
+    <PortContext.Provider value={portContext}>
     <View style={{ flex: 1, minHeight: 0, position: "relative", backgroundColor: colors.surface0 }}>
       {scopeMenuOpen || quickSettingsOpen ? (
         <Pressable
@@ -631,7 +691,7 @@ function SessionProcessesBody({
               onPress={() => {
                 setScopeMenuOpen(false);
                 setStopMenuOpen(false);
-                setConfirmStopIdleOpen(true);
+                requestStop({ scope: "idle", targets: bulkIdleProcesses, label: "idle processes" });
               }}
             />
           ) : null}
@@ -1139,6 +1199,42 @@ function SessionProcessesBody({
         </View>
       ) : null}
 
+      {data?.capabilities.ports && !resolvedDrilledUnit && !detailTarget ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 14,
+          paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: colors.border }}>
+          <Select<ListeningMode>
+            title={mode === "all" ? "All processes" : mode === "quiet" ? "Not listening" : "Listening"}
+            icon="Filter"
+            value={mode}
+            options={[
+              { value: "all", label: "All processes" },
+              { value: "listening", label: "Listening" },
+              { value: "quiet", label: "Not listening" },
+            ]}
+            onValueChange={({ value }) => {
+              setMode(value);
+              if (value !== "listening") setPorts("");
+            }}
+          />
+          <TextInput
+            accessibilityLabel="Filter by TCP port numbers"
+            placeholder="TCP ports: 3000, 5173"
+            placeholderTextColor={colors.foregroundMuted}
+            value={ports}
+            autoCorrect={false}
+            onChangeText={(value) => {
+              setPorts(value);
+              setMode(value.trim() ? "listening" : "all");
+            }}
+            style={{ flex: 1, minWidth: 0, fontSize: 12, padding: 5, color: colors.foreground,
+              borderWidth: 1, borderRadius: 6, borderColor: matches === null ? colors.statusDanger : colors.border }}
+          />
+          {mode !== "all" || ports ? (
+            <QuietButton label="Clear" colors={colors} onPress={() => { setPorts(""); setMode("all"); }} />
+          ) : null}
+        </View>
+      ) : null}
+
       <ScrollView
         style={{
           flex: 1,
@@ -1160,7 +1256,9 @@ function SessionProcessesBody({
           </Text>
         ) : !scoped || (lingeringOnly ? sortedLingering.length === 0 : scoped.totalProcessCount === 0) ? (
           <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>
-            {lingeringOnly
+            {matches === null ? "Enter TCP ports from 1 to 65535, separated by commas."
+              : matches ? "No processes match these filters."
+              : lingeringOnly
               ? isScoped
                 ? "No lingering processes in this scope."
                 : "No lingering processes are running."
@@ -1186,7 +1284,7 @@ function SessionProcessesBody({
             onEditWhitelist={openWhitelistSettings}
             onStop={(target) => {
               setDetailTarget(null);
-              void handleStop({
+              requestStop({
                 scope: "pids",
                 targets: [{ pid: target.proc.pid, startedAtMs: target.proc.startedAtMs }],
                 label: target.proc.command,
@@ -1197,7 +1295,7 @@ function SessionProcessesBody({
           <ProcessUnitDetailView
             unit={resolvedDrilledUnit.unit}
             context={resolvedDrilledUnit.context}
-            agentId={resolvedDrilledUnit.agentId}
+            session={resolvedDrilledUnit.session}
             sortMode={sortMode}
             stoppingPids={stoppingPids}
             investigatingKey={investigatingKey}
@@ -1205,10 +1303,10 @@ function SessionProcessesBody({
             stopVerb={stopVerb}
             colors={colors}
             onBack={() => setDrilledUnit(null)}
-            onOpenAgent={(agentId) => void handleOpenAgent(agentId)}
+            onOpenTarget={handleOpenTarget}
             onSelectDetail={setDetailTarget}
             onInvestigate={handleInvestigate}
-            onStop={(req) => void handleStop(req)}
+            onStop={requestStop}
           />
         ) : (
           <View style={{ gap: 18, position: "relative" }}>
@@ -1335,15 +1433,7 @@ function SessionProcessesBody({
                           paddingVertical={8}
                           onPress={() => {
                             setStopMenuOpen(false);
-                            if (isScoped) {
-                              void handleStop({
-                                scope: "pids",
-                                targets: bulkResidualRefs,
-                                label: `residual in ${scopeLabel.primary}`,
-                              });
-                            } else {
-                              void handleStop({ scope: "residual", label: "residual processes" });
-                            }
+                            requestStop({ scope: "residual", targets: residual, label: "residual processes" });
                           }}
                         >
                           <Text
@@ -1374,7 +1464,7 @@ function SessionProcessesBody({
                           paddingVertical={8}
                           onPress={() => {
                             setStopMenuOpen(false);
-                            setConfirmStopIdleOpen(true);
+                            requestStop({ scope: "idle", targets: bulkIdleProcesses, label: "idle processes" });
                           }}
                         >
                           <Text
@@ -1454,10 +1544,10 @@ function SessionProcessesBody({
                     onToggleWorkspace={handleToggleWorkspace}
                     onToggleTab={handleToggleTab}
                     onDrillUnit={handleDrillUnit}
-                    onOpenAgent={(agentId) => void handleOpenAgent(agentId)}
+                    onOpenTarget={handleOpenTarget}
                     onSelectDetail={setDetailTarget}
                     onInvestigate={handleInvestigate}
-                    onStop={(req) => void handleStop(req)}
+                    onStop={requestStop}
                   />
                 ))}
               </View>
@@ -1492,27 +1582,23 @@ function SessionProcessesBody({
         onOpenSettings={openWhitelistSettings}
       />
 
-      <StopIdleConfirmModal
-        open={confirmStopIdleOpen}
-        idleProcesses={bulkIdleProcesses}
-        gracefulStop={gracefulStop}
-        busy={bulkIdleProcesses.some((p) => stoppingPids.has(p.pid))}
-        colors={colors}
-        onClose={() => setConfirmStopIdleOpen(false)}
-        onConfirm={() => {
-          setConfirmStopIdleOpen(false);
-          if (isScoped) {
-            void handleStop({
-              scope: "pids",
-              targets: bulkIdleProcesses.map((p) => ({ pid: p.pid, startedAtMs: p.startedAtMs })),
-              label: `idle in ${scopeLabel.primary}`,
-            });
-          } else {
-            void handleStop({ scope: "idle", label: "idle processes" });
-          }
-        }}
-      />
+      {pendingStop ? (
+        <StopConfirmModal
+          processes={pendingStop.items}
+          label={pendingStop.request.label}
+          warnChildren={pendingStop.warnChildren}
+          gracefulStop={gracefulStop}
+          busy={pendingStop.items.some((p) => stoppingPids.has(p.pid))}
+          colors={colors}
+          onClose={() => setPendingStop(null)}
+          onConfirm={() => {
+            setPendingStop(null);
+            void handleStop(pendingStop.request);
+          }}
+        />
+      ) : null}
     </View>
+    </PortContext.Provider>
     </TooltipThemeProvider>
   );
 }
@@ -1628,7 +1714,7 @@ function WorkspaceHeaderButtonsSync({ client }: { client: PluginClientContext })
 }
 
 export function createProcessMonitorFooterItem(client: PluginClientContext) {
-  return function ProcessMonitorFooterItem({ theme, layout }: PluginSidebarItemProps) {
+  return function ProcessMonitorFooterItem({ theme, layout, host, navigation }: PluginSidebarItemProps & Pick<PluginSurfaceProps, "navigation">) {
     const [open, setOpen] = useState(false);
     const [openOptions, setOpenOptions] = useState<OpenModalOptions | undefined>(undefined);
     const { trailingText, hasLingering } = useFooterSnapshotSummary();
@@ -1711,6 +1797,8 @@ export function createProcessMonitorFooterItem(client: PluginClientContext) {
             {open ? (
               <SessionProcessesBody
                 client={client}
+                navigation={navigation}
+                hostId={host?.id}
                 colors={colors}
                 compact={layout.compact}
                 initialOptions={openOptions}
@@ -1725,11 +1813,13 @@ export function createProcessMonitorFooterItem(client: PluginClientContext) {
 }
 
 export function createProcessMonitorScreen(client: PluginClientContext) {
-  return function ProcessMonitorScreen({ theme, layout }: PluginSurfaceProps) {
+  return function ProcessMonitorScreen({ theme, layout, host, navigation }: PluginSurfaceProps) {
     return (
       <TooltipThemeProvider value={theme.colors}>
         <SessionProcessesBody
           client={client}
+          navigation={navigation}
+          hostId={host?.id}
           colors={theme.colors}
           compact={layout.compact}
         />
